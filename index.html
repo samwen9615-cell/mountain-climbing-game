@@ -190,6 +190,18 @@
     .chip .value{ font-size:20px; }
     .stamina-wrap{ top:66px; }
   }
+  .nickname-box{ margin:0 0 14px; text-align:left; }
+  .nickname-box label{ display:block; font-size:13px; font-weight:700; color:var(--muted); margin-bottom:6px; }
+  .nickname-box input{ width:100%; box-sizing:border-box; padding:11px 13px; border:2px solid var(--line); border-radius:12px; font:inherit; font-size:16px; background:#fff; color:#17384a; }
+  .mp-status{ font-size:12.5px; color:var(--muted); margin-top:7px; line-height:1.5; }
+  .leaderboard{ margin:0 0 18px; padding:0; list-style:none; display:flex; flex-direction:column; gap:6px; }
+  .leaderboard li{ display:flex; align-items:center; gap:8px; padding:8px 10px; border-radius:10px; background:var(--panel-soft); border:1px solid var(--line); font-size:14px; }
+  .leaderboard li.me{ outline:2px solid var(--gold); font-weight:800; }
+  .leaderboard .rank{ width:28px; text-align:center; font-weight:900; }
+  .leaderboard .who{ flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .leaderboard .online{ color:#1f9d55; font-size:11px; }
+  .leaderboard .height{ font-weight:900; white-space:nowrap; }
+  .leaderboard .empty{ color:var(--muted); justify-content:center; }
   @media (prefers-reduced-motion: reduce){
     .stamina-fill.low{ animation:none; }
     .banner{ transition:none; }
@@ -229,6 +241,11 @@
             <div><div class="num" id="ovHeight">0</div><div class="cap">爬了（階）</div></div>
             <div><div class="num" id="ovBest">0</div><div class="cap">最高紀錄</div></div>
             <div><div class="num" id="ovGems">0</div><div class="cap">寶石</div></div>
+          </div>
+          <div class="nickname-box">
+            <label for="nicknameInput">你的暱稱（會出現在排行榜和小旗子上）</label>
+            <input id="nicknameInput" maxlength="12" autocomplete="nickname" placeholder="例如：阿浪">
+            <div class="mp-status" id="mpStatus">多人連線準備中…</div>
           </div>
           <button class="big-btn" id="ovBtn">開始爬山</button>
         </div>
@@ -274,11 +291,30 @@
 
     <div class="tip"><b>小訣竅：</b>眼睛先看上面兩三階再出手；連續快速往上爬可以累積連擊加分。每往上爬一階都會回復體力，猶豫太久體力就會見底喔。</div>
 
+    <h3>🏆 多人排行榜</h3>
+    <ol class="leaderboard" id="leaderboard"><li class="empty">連線後顯示大家的最高紀錄</li></ol>
+    <p class="sub">路上右側的小旗子是其他玩家爬到的最高位置；綠點代表對方現在正在爬。</p>
+
     <button class="restart-btn" id="restartBtn">↺ 重新開始</button>
     <p class="shortcuts">R 重新開始 · P 暫停 · M 靜音<br>手機可以直接點畫面下方的按鈕</p>
   </aside>
 </main>
 
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script>
+  // ===== Firebase 設定（已填入你的專案） =====
+  window.FIREBASE_CONFIG = {
+    apiKey: "AIzaSyAgzuxFq7JvmQT2q10Oicid_qq3JgT5b9M",
+    authDomain: "moutain-climbing-game.firebaseapp.com",
+    databaseURL: "https://moutain-climbing-game-default-rtdb.asia-southeast1.firebasedatabase.app",
+    projectId: "moutain-climbing-game",
+    storageBucket: "moutain-climbing-game.firebasestorage.app",
+    messagingSenderId: "1060238990353",
+    appId: "1:1060238990353:web:a852b06cbae814c59a65b0"
+  };
+</script>
 <script>
 (function(){
   "use strict";
@@ -310,8 +346,137 @@
     zoneNext: document.getElementById('zoneNext'),
     zoneFill: document.getElementById('zoneFill'),
     muteBtn: document.getElementById('muteBtn'),
-    pauseBtn: document.getElementById('pauseBtn')
+    pauseBtn: document.getElementById('pauseBtn'),
+    nicknameInput: document.getElementById('nicknameInput'),
+    mpStatus: document.getElementById('mpStatus'),
+    leaderboard: document.getElementById('leaderboard')
   };
+
+
+  /* ---------------- multiplayer (Firebase) ---------------- */
+  var mp = { uid:null, ref:null, players:{}, ready:false, synced:false, fallbackName:'', lastPublish:0, lastHeight:-1 };
+  function cleanNickname(v){
+    v = String(v || '').replace(/[<>&"']/g,'').trim().slice(0,12);
+    return v;
+  }
+  function myNickname(){
+    var v=cleanNickname(els.nicknameInput.value);
+    if(v) return v;
+    if(!mp.fallbackName) mp.fallbackName='登山者' + Math.floor(100 + Math.random()*900);
+    return mp.fallbackName;
+  }
+  function setMpStatus(text){ if(els.mpStatus) els.mpStatus.textContent = text; }
+  function saveLocal(){
+    try{
+      localStorage.setItem('climb-nickname', els.nicknameInput.value.trim());
+      localStorage.setItem('climb-best', String(best));
+    }catch(e){}
+  }
+  function publishPresence(force){
+    if(!mp.ready || !mp.synced || !mp.ref) return;
+    var now = Date.now();
+    if(!force && player.row === mp.lastHeight) return;
+    if(!force && now - mp.lastPublish < 300) return;
+    mp.lastPublish = now; mp.lastHeight = player.row;
+    saveLocal();
+    mp.ref.set({
+      name: myNickname(),
+      height: player.row,
+      best: Math.max(best, peak, player.row),
+      online: true,
+      updatedAt: firebase.database.ServerValue.TIMESTAMP
+    }).catch(function(){ setMpStatus('多人連線寫入失敗，請檢查 Firebase 規則。'); });
+  }
+  function flagColor(name){
+    var colors=['#e4572e','#2e86ab','#7b2d8b','#1f9d55','#d1495b','#30638e','#f2a104'];
+    var h=0; for(var i=0;i<name.length;i++) h=(h*31+name.charCodeAt(i))>>>0;
+    return colors[h%colors.length];
+  }
+  function renderLeaderboard(){
+    var list = Object.keys(mp.players).map(function(uid){
+      var p=mp.players[uid]||{}; return {uid:uid,name:cleanNickname(p.name)||'登山者',best:Number(p.best)||0,height:Number(p.height)||0,online:!!p.online};
+    }).sort(function(a,b){ return b.best-a.best || b.height-a.height; }).slice(0,10);
+    els.leaderboard.innerHTML='';
+    if(!list.length){
+      var empty=document.createElement('li'); empty.className='empty'; empty.textContent='還沒有紀錄，第一面旗子等你插！';
+      els.leaderboard.appendChild(empty); return;
+    }
+    list.forEach(function(p,i){
+      var li=document.createElement('li'); if(p.uid===mp.uid) li.className='me';
+      var rank=document.createElement('span'); rank.className='rank'; rank.textContent=(i===0?'🥇':i===1?'🥈':i===2?'🥉':(i+1));
+      var who=document.createElement('span'); who.className='who'; who.textContent='🚩 '+p.name+(p.uid===mp.uid?'（你）':'');
+      var on=document.createElement('span'); on.className='online'; on.textContent=p.online?'● 正在爬':'';
+      var h=document.createElement('span'); h.className='height'; h.textContent=p.best+' 階';
+      li.appendChild(rank); li.appendChild(who); li.appendChild(on); li.appendChild(h);
+      els.leaderboard.appendChild(li);
+    });
+  }
+  function drawOneFlag(row,name,label,online,slot){
+    var base=gridToPx(COLS-1,row);
+    var x=Math.min(W-8, base.x + cellW*0.46);
+    var y=base.y - slot*18;
+    var color=flagColor(name);
+    ctx.save();
+    ctx.globalAlpha=online?1:0.88;
+    ctx.strokeStyle='#5b4632'; ctx.lineWidth=3; ctx.beginPath(); ctx.moveTo(x,y); ctx.lineTo(x,y-34); ctx.stroke();
+    ctx.fillStyle=color; ctx.beginPath(); ctx.moveTo(x,y-34); ctx.lineTo(x-24,y-27); ctx.lineTo(x,y-20); ctx.closePath(); ctx.fill();
+    ctx.font='700 11px "Noto Sans TC",sans-serif'; ctx.textAlign='right'; ctx.textBaseline='middle';
+    var text=(online?'● ':'')+name+' '+label;
+    var tw=ctx.measureText(text).width;
+    ctx.fillStyle='rgba(255,255,255,0.88)';
+    roundRect(x-tw-34,y-48,tw+10,17,8); ctx.fill();
+    ctx.fillStyle='#17384a'; ctx.fillText(text,x-29,y-39);
+    ctx.restore();
+  }
+  function drawFlags(rMin,rMax){
+    var slots={};
+    Object.keys(mp.players).forEach(function(uid){
+      if(uid===mp.uid) return;
+      var p=mp.players[uid]||{}, name=cleanNickname(p.name)||'登山者';
+      var bestRow=Number(p.best)||0, curRow=Number(p.height)||0;
+      if(bestRow>=rMin && bestRow<=rMax && bestRow>0){
+        slots[bestRow]=(slots[bestRow]||0)+1;
+        drawOneFlag(bestRow,name,bestRow+'階',false,slots[bestRow]-1);
+      }
+      if(p.online && curRow>=rMin && curRow<=rMax && curRow!==bestRow){
+        slots[curRow]=(slots[curRow]||0)+1;
+        drawOneFlag(curRow,name,'現在 '+curRow+'階',true,slots[curRow]-1);
+      }
+    });
+  }
+  function initMultiplayer(){
+    try{
+      els.nicknameInput.value=localStorage.getItem('climb-nickname')||'';
+      best=Math.max(best, Number(localStorage.getItem('climb-best'))||0);
+    }catch(e){}
+    els.nicknameInput.addEventListener('input',function(){ saveLocal(); publishPresence(true); });
+    var cfg=window.FIREBASE_CONFIG||{};
+    if(!window.firebase || String(cfg.apiKey||'').indexOf('PASTE_')===0){
+      setMpStatus('尚未填入 Firebase 設定：目前可單人遊玩，填好後排行榜與旗子就會連線。');
+      return;
+    }
+    try{
+      firebase.initializeApp(cfg);
+      firebase.auth().signInAnonymously().catch(function(){
+        setMpStatus('匿名登入失敗：請到 Firebase Authentication 啟用 Anonymous。');
+      });
+      firebase.auth().onAuthStateChanged(function(user){
+        if(!user) return;
+        mp.uid=user.uid;
+        mp.ref=firebase.database().ref('players/'+user.uid);
+        mp.ready=true;
+        mp.ref.onDisconnect().update({online:false,updatedAt:firebase.database.ServerValue.TIMESTAMP});
+        firebase.database().ref('players').on('value',function(snap){
+          mp.players=snap.val()||{};
+          var mine=mp.players[mp.uid];
+          if(mine && Number(mine.best)>best){ best=Number(mine.best); updateHud(); }
+          if(!mp.synced){ mp.synced=true; publishPresence(true); }
+          renderLeaderboard();
+          setMpStatus('已連線：排行榜與其他玩家的小旗子即時更新中。');
+        },function(){ setMpStatus('讀取排行榜失敗，請檢查 Firebase 規則。'); });
+      });
+    }catch(e){ setMpStatus('Firebase 初始化失敗，請檢查設定值。'); }
+  }
 
   /* ---------------- zones / palettes ---------------- */
   var ZONES = [
@@ -424,6 +589,7 @@
     state = 'ready';
     showOverlay('ready');
     updateHud();
+    publishPresence(true);
   }
 
   /* ---------------- audio ---------------- */
@@ -591,6 +757,7 @@
       sfx.gem();
     }
     updateHud();
+    publishPresence(false);
     nextMove();
   }
   function startFall(cause){
@@ -604,6 +771,7 @@
   function gameOver(cause){
     state = 'over';
     if(peak > best) best = peak;
+    saveLocal(); publishPresence(true);
     updateHud();
     showOverlay('over', cause);
   }
@@ -1020,6 +1188,7 @@
       for(var c=0;c<COLS;c++) drawSlab(c, r, pal, time);
       if(r>0 && r%10===0) drawSign(r);
     }
+    drawFlags(rMin, rMax);
     // ground grass at the very bottom start
     if(camRow < 3){
       var gp = gridToPx(2, 0);
@@ -1137,6 +1306,7 @@
     KeyD:'right', ArrowRight:'right'
   };
   document.addEventListener('keydown', function(ev){
+    if(ev.target && (ev.target.tagName==='INPUT' || ev.target.tagName==='TEXTAREA')) return;
     if(ev.metaKey || ev.ctrlKey || ev.altKey) return;
     var dir = KEYMAP[ev.code];
     if(dir){
@@ -1171,6 +1341,7 @@
   bindControl('btnRight','right');
 
   function overlayAction(){
+    els.nicknameInput.value=myNickname(); saveLocal(); publishPresence(true);
     ensureAudio();
     if(state === 'ready'){ state = 'playing'; showOverlay('none'); }
     else if(state === 'paused'){ state = 'playing'; showOverlay('none'); }
@@ -1190,6 +1361,7 @@
   els.muteBtn.addEventListener('click', function(){ ensureAudio(); toggleMute(); els.muteBtn.blur(); });
 
   resize();
+  initMultiplayer();
   reset();
   requestAnimationFrame(frame);
 })();
