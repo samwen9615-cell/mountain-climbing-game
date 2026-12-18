@@ -354,7 +354,7 @@
 
 
   /* ---------------- multiplayer (Firebase) ---------------- */
-  var mp = { uid:null, ref:null, players:{}, ready:false, synced:false, fallbackName:'', lastPublish:0, lastHeight:-1 };
+  var mp = { uid:null, ref:null, players:{}, ready:false, synced:false, fallbackName:'', lastPublish:0, lastHeight:-1, publishTimer:null, renderTimer:null, lastRender:0, nicknameTimer:null };
   function cleanNickname(v){
     v = String(v || '').replace(/[<>&"']/g,'').trim().slice(0,12);
     return v;
@@ -376,7 +376,18 @@
     if(!mp.ready || !mp.synced || !mp.ref) return;
     var now = Date.now();
     if(!force && player.row === mp.lastHeight) return;
-    if(!force && now - mp.lastPublish < 300) return;
+    /* 80 人同時玩時，每一步都寫入會讓所有裝置一直收到更新；
+       一般移動最多約 0.8 秒同步一次，但用 trailing timer 保證停下來的最後高度也會送出。 */
+    if(!force && now - mp.lastPublish < 800){
+      if(!mp.publishTimer){
+        mp.publishTimer = setTimeout(function(){
+          mp.publishTimer = null;
+          publishPresence(false);
+        }, 800 - (now - mp.lastPublish));
+      }
+      return;
+    }
+    if(mp.publishTimer){ clearTimeout(mp.publishTimer); mp.publishTimer = null; }
     mp.lastPublish = now; mp.lastHeight = player.row;
     saveLocal();
     mp.ref.set({
@@ -392,7 +403,19 @@
     var h=0; for(var i=0;i<name.length;i++) h=(h*31+name.charCodeAt(i))>>>0;
     return colors[h%colors.length];
   }
-  function renderLeaderboard(){
+  function renderLeaderboard(force){
+    /* 80 人同時更新時，不必每筆資料都重畫排行榜；最多約 0.5 秒重畫一次。 */
+    var now = Date.now();
+    if(!force && now - mp.lastRender < 500){
+      if(!mp.renderTimer){
+        mp.renderTimer = setTimeout(function(){
+          mp.renderTimer = null;
+          renderLeaderboard(true);
+        }, 500 - (now - mp.lastRender));
+      }
+      return;
+    }
+    mp.lastRender = now;
     var list = Object.keys(mp.players).map(function(uid){
       var p=mp.players[uid]||{}; return {uid:uid,name:cleanNickname(p.name)||'登山者',best:Number(p.best)||0,height:Number(p.height)||0,online:!!p.online};
     }).sort(function(a,b){ return b.best-a.best || b.height-a.height; }).slice(0,10);
@@ -429,19 +452,23 @@
     ctx.restore();
   }
   function drawFlags(rMin,rMax){
-    var slots={};
+    var slots={}, flags=[];
     Object.keys(mp.players).forEach(function(uid){
       if(uid===mp.uid) return;
       var p=mp.players[uid]||{}, name=cleanNickname(p.name)||'登山者';
       var bestRow=Number(p.best)||0, curRow=Number(p.height)||0;
       if(bestRow>=rMin && bestRow<=rMax && bestRow>0){
-        slots[bestRow]=(slots[bestRow]||0)+1;
-        drawOneFlag(bestRow,name,bestRow+'階',false,slots[bestRow]-1);
+        flags.push({row:bestRow,name:name,label:bestRow+'階',online:false,best:bestRow});
       }
       if(p.online && curRow>=rMin && curRow<=rMax && curRow!==bestRow){
-        slots[curRow]=(slots[curRow]||0)+1;
-        drawOneFlag(curRow,name,'現在 '+curRow+'階',true,slots[curRow]-1);
+        flags.push({row:curRow,name:name,label:'現在 '+curRow+'階',online:true,best:bestRow});
       }
+    });
+    /* 80 人時同一階可能擠滿旗子；正在爬的人優先，同階最多畫 3 面，避免蓋住山路。 */
+    flags.sort(function(a,b){ return (b.online-a.online) || (b.best-a.best); });
+    flags.forEach(function(f){
+      slots[f.row]=(slots[f.row]||0)+1;
+      if(slots[f.row]<=3) drawOneFlag(f.row,f.name,f.label,f.online,slots[f.row]-1);
     });
   }
   function initMultiplayer(){
@@ -449,7 +476,11 @@
       els.nicknameInput.value=localStorage.getItem('climb-nickname')||'';
       best=Math.max(best, Number(localStorage.getItem('climb-best'))||0);
     }catch(e){}
-    els.nicknameInput.addEventListener('input',function(){ saveLocal(); publishPresence(true); });
+    els.nicknameInput.addEventListener('input',function(){
+      saveLocal();
+      if(mp.nicknameTimer) clearTimeout(mp.nicknameTimer);
+      mp.nicknameTimer = setTimeout(function(){ mp.nicknameTimer=null; publishPresence(true); }, 600);
+    });
     var cfg=window.FIREBASE_CONFIG||{};
     if(!window.firebase || String(cfg.apiKey||'').indexOf('PASTE_')===0){
       setMpStatus('尚未填入 Firebase 設定：目前可單人遊玩，填好後排行榜與旗子就會連線。');
@@ -550,21 +581,24 @@
     var count = brokenCountFor(r);
     var prev = r>0 ? rows[r-1] : null;
     var broken = {};
-    for(var attempt=0; attempt<90; attempt++){
-      broken = {};
-      var cols = [0,1,2,3,4].sort(function(){ return Math.random()-0.5; });
-      for(var i=0;i<count;i++) broken[cols[i]] = true;
-      if(!prev) break;
-      // guarantee: every safe stretch of the row below has a way up
-      var segs = safeSegments(prev), ok = true;
-      for(var s=0;s<segs.length && ok;s++){
-        var any=false;
-        for(var c=segs[s][0]; c<=segs[s][1]; c++) if(!broken[c]) { any=true; break; }
-        if(!any) ok=false;
+    /* Guarantee a way up: protect one column above every safe stretch
+       of the row below, then place broken stairs only on unprotected
+       columns. If there are not enough unprotected columns (e.g. the
+       row below has three isolated safe stretches), use fewer broken
+       stairs instead of ever blocking a stretch. */
+    var protectedCols = {};
+    if(prev){
+      var segs = safeSegments(prev);
+      for(var s=0;s<segs.length;s++){
+        var lo=segs[s][0], hi=segs[s][1];
+        protectedCols[lo + Math.floor(Math.random()*(hi-lo+1))] = true;
       }
-      if(ok) break;
-      if(attempt===89){ broken={}; if(count>0) broken[Math.floor(Math.random()*COLS)]=true; }
     }
+    var candidates = [];
+    for(var c=0;c<COLS;c++) if(!protectedCols[c]) candidates.push(c);
+    candidates.sort(function(){ return Math.random()-0.5; });
+    count = Math.min(count, candidates.length);
+    for(var i=0;i<count;i++) broken[candidates[i]] = true;
     var gem = -1;
     if(r>4 && Math.random()<0.16){
       var safeCols=[];
